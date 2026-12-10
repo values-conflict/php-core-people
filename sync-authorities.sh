@@ -147,8 +147,11 @@ jq --exit-status '
 	(.phpNetToGithub | type) == "object"
 	and (.displayNames | type) == "object"
 	and ((.excluded // []) | type == "array" and all(type == "string"))
+	and ((.otherGithubUsernames // {}) | type == "object" and all(.[]; type == "array" and all(type == "string")))
+	# a login can only belong to one person, and can only be listed once
+	and ((.otherGithubUsernames // {}) | [ to_entries[] | .key, .value[] | ascii_downcase ] | length == (unique | length))
 ' "$overridesFile" > /dev/null \
-	|| { echo >&2 "error: overrides file '$overridesFile' needs object-valued \"phpNetToGithub\" and \"displayNames\" keys, and an \"excluded\" array of strings if present"; exit 1; }
+	|| { echo >&2 "error: overrides file '$overridesFile' needs object-valued \"phpNetToGithub\" and \"displayNames\" keys, an \"excluded\" array of strings if present, and an \"otherGithubUsernames\" object of string arrays if present (with no GitHub login listed twice)"; exit 1; }
 
 if [ -n "${GITHUB_TOKEN:-}" ]; then
 	export GITHUB_TOKEN # curl reads it from its own environment
@@ -276,6 +279,22 @@ buildEvidence() {
 		> "$derived/handle-evidence.json"
 }
 
+# fetchProfile LOGIN: caches the GitHub profile of LOGIN, and fails when there is no usable one
+# (an empty file is our marker for "no such account", so we do not ask again)
+fetchProfile() {
+	local login="$1"
+	local profile="$cacheDir/api/users/$login.json"
+	local status=0
+	fetch "https://api.github.com/users/$login" "$profile" immutable || status=$?
+	if [ "$status" -eq 3 ]; then
+		: > "$profile"
+	elif [ "$status" -ne 0 ]; then
+		echo >&2 "warning: could not fetch the GitHub profile of '$login' (skipping)"
+		return 1
+	fi
+	[ -s "$profile" ]
+}
+
 # the "<username>@php.net" bridge only reaches as far back as the git window, so ask GitHub about the older commits of everyone still unmapped
 # (needs a merge first, to know who that is)
 syncEmailHistory() {
@@ -288,23 +307,14 @@ syncEmailHistory() {
 # or a php-src commit author name equals the people.php.net name (the profile goes first because GitHub answers commit searches for
 # logins that do not exist with a 500)
 syncLoginEvidence() {
-	local users user status profile
+	local users user status
 	users="$(jq --raw-output '.report.historyCandidates[].phpNetUsername | select(test("^[a-z0-9-]+$"))' "$derived/merged.json")"
 	while IFS= read -r user; do
 		if [ -z "$user" ]; then
 			continue
 		fi
 
-		profile="$cacheDir/api/users/$user.json"
-		status=0
-		fetch "https://api.github.com/users/$user" "$profile" immutable || status=$?
-		if [ "$status" -eq 3 ]; then
-			: > "$profile" # no such account (an empty file is our marker, so we do not ask again)
-		elif [ "$status" -ne 0 ]; then
-			echo >&2 "warning: could not fetch the GitHub profile of '$user' (skipping)"
-			continue
-		fi
-		if [ ! -s "$profile" ]; then
+		if ! fetchProfile "$user"; then
 			continue
 		fi
 
@@ -320,14 +330,13 @@ syncLoginEvidence() {
 # public members of the php org that no php.net username points at yet might be the people still unmapped, so fetch their profile names
 # (merge.jq only accepts a member whose profile name equals the people.php.net name, and only when exactly one member does)
 syncMemberProfiles() {
-	local logins login status profile
+	local logins login
 	logins="$(
 		jq --raw-output '
 			if (.report.historyCandidates | length) == 0 then empty else
-				.authorities
-				| to_entries[]
-				| select(.value.phpNetUsername == null and (.value.roles | index("php-org-member")))
-				| .key
+				.people[]
+				| select(.phpNetUsername == null and (.roles | index("php-org-member")))
+				| .githubUsernames[]
 				| select(test("^[A-Za-z0-9-]+$"))
 			end
 		' "$derived/merged.json"
@@ -336,14 +345,21 @@ syncMemberProfiles() {
 		if [ -z "$login" ]; then
 			continue
 		fi
-		profile="$cacheDir/api/users/$login.json"
-		status=0
-		fetch "https://api.github.com/users/$login" "$profile" immutable || status=$?
-		if [ "$status" -eq 3 ]; then
-			: > "$profile"
-		elif [ "$status" -ne 0 ]; then
-			echo >&2 "warning: could not fetch the GitHub profile of '$login' (skipping)"
+		fetchProfile "$login" || :
+	done <<<"$logins"
+	buildEvidence
+}
+
+# the display name of everyone whose name did not come from an override or people.php.net can come from their GitHub profile,
+# so fetch the profiles of those (needs a merge first, to know who that is)
+syncDisplayProfiles() {
+	local logins login
+	logins="$(jq --raw-output '.report.profileCandidates[] | select(test("^[A-Za-z0-9-]+$"))' "$derived/merged.json")"
+	while IFS= read -r login; do
+		if [ -z "$login" ]; then
+			continue
 		fi
+		fetchProfile "$login" || :
 	done <<<"$logins"
 	buildEvidence
 }
@@ -538,6 +554,7 @@ merge() {
 		--slurpfile rfcVotes "$derived/rfc-votes.json" \
 		--slurpfile people "$derived/people.json" \
 		--slurpfile evidence "$derived/handle-evidence.json" \
+		--slurpfile profiles "$derived/github-profiles.json" \
 		--slurpfile packagist "$derived/packagist-owners.json" \
 		--slurpfile gravatar "$derived/gravatar.json" \
 		--slurpfile overrides "$overridesFile" \
@@ -604,7 +621,10 @@ syncMemberProfiles
 merge
 syncOutsideEvidence
 merge
+syncDisplayProfiles
+merge
 
 writeOutput
 
-jq --raw-output --arg status "$outputStatus" '"\($status) \(input_filename): \(.authorities | length) authorities, \(.unmappedPhpNetUsers | length) unmapped php.net users"' "$output"
+jq --raw-output '.report.multiplePhpNetUsernames[] | "warning: one person has several php.net usernames, only the first is in the dataset: \(join(" "))"' "$derived/merged.json" >&2
+jq --raw-output --arg status "$outputStatus" '"\($status) \(input_filename): \(.people | length) people, \(.people | map(select(.githubUsernames | length == 0)) | length) without a GitHub account"' "$output"

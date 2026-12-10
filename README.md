@@ -1,6 +1,6 @@
 # php-core-people
 
-Builds `data/authorities.json`: a dataset of people with official standing in the PHP project, keyed by GitHub username, so they can be recognized when they show up in GitHub threads.
+Builds `data/authorities.json`: a dataset of people with official standing in the PHP project, with their GitHub usernames, so they can be recognized when they show up in GitHub threads.
 
 ```console
 $ export GITHUB_TOKEN=...   # optional, but a first run without it takes hours
@@ -23,38 +23,62 @@ Everything personal lives in `data/` (the dataset, its report, and your override
 
 ```json
 {
-	"authorities": {
-		"someone": {
+	"generatedAt": "2026-11-20T00:00:00Z",
+	"people": [
+		{
 			"displayName": "Some One",
 			"extensions": [ "mysqli" ],
-			"githubUsername": "someone",
+			"githubUsernames": [ "someone", "someone-else" ],
 			"lastCommitDate": "2026-03-01",
 			"phpNetUsername": "someone",
 			"rfcVotesCount": 7,
 			"roles": [ "php-src-committer", "rfc-voter", "extension-maintainer", "php-org-member" ]
-		}
-	},
-	"generatedAt": "2026-11-20T00:00:00Z",
-	"unmappedPhpNetUsers": [
+		},
 		{
+			"displayName": "Other One",
 			"extensions": [],
+			"githubUsernames": [],
+			"lastCommitDate": null,
 			"phpNetUsername": "other",
-			"rfcVotesCount": 3
+			"rfcVotesCount": 3,
+			"roles": [ "rfc-voter" ]
 		}
 	]
 }
 ```
 
-Keys are sorted and nothing else varies between runs except `generatedAt` (pin it with `SOURCE_DATE_EPOCH`), so diffs show real changes.
+Each person is listed once, however many GitHub accounts they have (none, for someone we could not tie to a GitHub account).  Keys are sorted and nothing else varies between runs except `generatedAt` (pin it with `SOURCE_DATE_EPOCH`), so diffs show real changes.
+
+- `githubUsernames` -- the person's GitHub logins, the primary one first (empty when we found none); a login is never in two people
+- `phpNetUsername` -- their `php.net` username, or `null` for someone known only from GitHub
+- `displayName` -- see below
 
 - `php-src-committer` -- appears as the committer of a `php/php-src` `master` commit in the window (`--commits-since`, default 3 years), other than `web-flow`
 - `rfc-voter` -- cast a vote on a closed ("Accepted", "Implemented", or "Declined") RFC since `--rfc-since` (default 2 years); `rfcVotesCount` is the number of such RFCs
 - `extension-maintainer` -- listed with a `@php.net` address and no closed date range in `EXTENSIONS`
 - `php-org-member` -- a public member of the `php` GitHub organization
-- `lastCommitDate` -- newest commit in the window that the person authored or committed
-- `unmappedPhpNetUsers` -- `php.net` accounts with votes, extensions, or `php-src` commits that we could not tie to a GitHub account
+- `lastCommitDate` -- newest commit in the window that the person authored or committed, with any of their accounts
 
-`data/resolution-report.json` is written beside the dataset every run, and records which step resolved each `php.net` username (see below), which is the thing to read when reviewing name matches.  Its `parameters` key remembers the windows you asked for (see below) and records the dates they actually came to.
+The roles, `extensions`, and `rfcVotesCount` add up across all of a person's accounts, and people are sorted by their primary login (without any last, by `php.net` username).  There is no key to look someone up by, since a person can be known by several handles, so index by whichever one you have:
+
+```console
+$ jq --arg login SomeOne '.people[] | select(any(.githubUsernames[]; ascii_downcase == ($login | ascii_downcase)))' data/authorities.json
+```
+
+`data/resolution-report.json` is written beside the dataset every run, and records which step resolved each `php.net` username (see below), which is the thing to read when reviewing name matches, and where each `displayName` came from.  Its `parameters` key remembers the windows you asked for (see below) and records the dates they actually came to.
+
+## Display names
+
+`displayName` is the first of these that exists:
+
+1. `displayNames` in `data/overrides.json`
+2. the name `people.php.net` shows for the person's `php.net` username
+3. the person's GitHub profile name
+4. the name they used in recent `php-src` commits
+
+Only names with more than one word count for steps 3 and 4 (a lone "Dmitry", or a handle typed into the name field, proves nothing), and `null` means none of them had one.
+
+"Recent" means the commits in the 180 days before the person's newest commit, counted across all of their accounts: that picks a rename up within months, and a short-lived `git config` accident cannot outvote the real name.  With fewer than 3 commits in that window (most people), the name they used most over the whole commit window decides instead.  GitHub profile names win over commit names because people keep them current, but that is also where "G. Caruso" beats "Gabriel Caruso", so pin the ones you disagree with in `displayNames`.
 
 ## Tracking changes over time
 
@@ -82,7 +106,7 @@ A value you pass is remembered as you wrote it in `resolution-report.json` besid
 | `https://wiki.php.net/rfc` and the closed RFC pages | RFC voters (the `doodle__results` vote tables) |
 | `EXTENSIONS` in `php-src` | extension maintainers |
 | `https://people.php.net/USERNAME` | display names for `php.net` accounts |
-| `GET /users/LOGIN`, `GET /repos/php/php-src/commits?author=LOGIN` | profile names and commit author names, to confirm same-handle and org-member matches |
+| `GET /users/LOGIN`, `GET /repos/php/php-src/commits?author=LOGIN` | profile names and commit author names, to confirm same-handle and org-member matches, and profile names for display names |
 | `https://packagist.org/packages/list.json?vendor=USERNAME` | candidate GitHub owners for accounts nothing else resolves |
 | `https://gravatar.com/MD5-OF-USERNAME@php.net.json` | verified GitHub accounts on the Gravatar profile of the `php.net` address |
 
@@ -107,8 +131,9 @@ For step 3 to have anything to match, accounts still unresolved after the first 
 `data/overrides.json` is yours and stays out of the repo; `overrides.example.json` shows the shape, and the script falls back to it (ie, to no overrides) when there is no `data/overrides.json`.
 
 - `phpNetToGithub` -- pins a `php.net` username to a GitHub login (use GitHub's exact casing)
-- `displayNames` -- sets the `displayName` of a GitHub login
-- `excluded` -- `php.net` usernames or GitHub logins (any casing) to leave out of the output entirely, including the login an excluded `php.net` username resolved to; an excluded username is not even looked up on `people.php.net`
+- `displayNames` -- sets the `displayName` of the person with that GitHub login or `php.net` username
+- `otherGithubUsernames` -- lists more GitHub logins of the same person, under their primary login (`{ "KalleZ": [ "kallesommernielsen" ] }`), so they are one entry rather than two; a login can be listed only once, across the primary logins and the others together
+- `excluded` -- `php.net` usernames or GitHub logins (any casing) to leave out of the output entirely, including the login an excluded `php.net` username resolved to (and, for a primary login, the accounts listed under it); an excluded username is not even looked up on `people.php.net`
 
 Overrides beat the automatic steps on purpose: an override exists to fix a wrong guess, so it cannot sit behind the guess.  A pinned account's `USERNAME@php.net` commits are also attributed to the pinned login (and never looked up, which matters when GitHub's search 500s on an address).
 
@@ -139,7 +164,9 @@ Everything fetched lives under `--cache-dir` (default `.cache`, deliberately out
 - Display-name matching is exact after lowercasing and stripping diacritics, so "Marcus Börger" does not match "Marcus Boerger".  Add those to `data/overrides.json`.
 - Name matches are a heuristic (two people can share a name), so skim the `"via": "name"` and `"via": "handle"` entries in `data/resolution-report.json` when the data matters.
 - GitHub noreply addresses carry the numeric account id, and we use it to collapse renamed accounts into the newest login we saw (so a person who was `old-name` and is now `new-name` is one entry).  If they have not committed since renaming, we can still list the old login.
-- `displayName` prefers the `people.php.net` name, then the git name the person used most.
+- Two accounts of one person are only joined when `otherGithubUsernames` says so (apart from renames, which noreply addresses reveal).
+- A person with several `php.net` usernames shows only the first (a warning says so); none are known today.
+- `displayName` only takes names from `people.php.net` and GitHub profiles when the person has the corresponding account, so people we only know from commits can have a rougher name, or `null`.
 - GitHub's commit search occasionally answers 500 for good on a particular email.  Such lookups are skipped with a warning, remembered as failed for a week (so they stop burning requests on every run; `--refresh-cache` forgets them), and a `data/overrides.json` entry covers for them.
 - Only `master` is read; release branches get merged into it, so their committers still appear.
 - `lastCommitDate` can only be as old as `--commits-since`; someone who last committed before that has `null`.
